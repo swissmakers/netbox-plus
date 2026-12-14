@@ -637,6 +637,10 @@ STATICFILES_DIRS = (
     # the pre-rendered site); collectstatic tolerates that.
     ('docs', _PATHS.static_docs_root),  # Prefix with /docs
 )
+STATICFILES_FINDERS = (
+    'django.contrib.staticfiles.finders.FileSystemFinder',
+    'netbox.staticfiles.AppDirectoriesFinder',
+)
 
 # When True, Django serves collected static files from STATIC_ROOT (e.g. Gunicorn-only Docker). Reverse proxies
 # should set this to False and alias STATIC_URL to STATIC_ROOT instead.

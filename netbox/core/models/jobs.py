@@ -5,6 +5,7 @@ from functools import partial
 
 import django_rq
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
@@ -20,6 +21,7 @@ from rq.job import JobStatus
 from core.choices import JobNotificationChoices, JobStatusChoices
 from core.dataclasses import JobLogEntry
 from core.events import JOB_COMPLETED, JOB_ERRORED, JOB_FAILED
+from core.exceptions import JobFailed
 from core.models import ObjectType
 from core.signals import job_end, job_start
 from extras.models import Notification
@@ -200,9 +202,9 @@ class Job(models.Model):
 
     def _rq_job_is_live(self):
         """
-        Return whether this job's RQ task may still run, i.e. it exists and has not ended or left its queue unstarted.
-        For a pending or scheduled job, a task that is not live can indicate a lost task, but callers must account
-        for enqueue callbacks deferred until transaction commit.
+        Return whether this job's RQ task may still run.
+
+        A missing task may still be awaiting transaction commit. Callers must account for deferred enqueue callbacks.
         """
         rq_queue_name = self.queue_name or get_queue_for_model(self.object_type.model if self.object_type else None)
         queue = django_rq.get_queue(rq_queue_name)
@@ -210,6 +212,14 @@ class Job(models.Model):
         if rq_job is None:
             return False
         status = rq_job.get_status(refresh=False)
+        if status == JobStatus.SCHEDULED and rq_job.id not in queue.scheduled_job_registry:
+            # The scheduler may have queued the task since we fetched it.
+            try:
+                status = rq_job.get_status()
+            except InvalidJobOperation:
+                return False
+            if status == JobStatus.SCHEDULED:
+                return False
         # A single-queue worker holds the task on the intermediate queue until it marks it started
         if status == JobStatus.QUEUED and (
             queue.get_job_position(rq_job) is None and
@@ -225,27 +235,74 @@ class Job(models.Model):
                 return False
         return status not in (JobStatus.FINISHED, JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED)
 
-    def delete(self, *args, **kwargs):
+    def _delete_scheduled_rq_job(self):
+        """
+        Delete this job's RQ task if it is still scheduled.
+        """
+        rq_queue_name = self.queue_name or get_queue_for_model(self.object_type.model if self.object_type else None)
+        rq_job = django_rq.get_queue(rq_queue_name).fetch_job(str(self.job_id))
+        if rq_job and rq_job.get_status(refresh=False) == JobStatus.SCHEDULED:
+            rq_job.delete(remove_from_queue=False)
+
+    def delete(self, using=None, *args, **kwargs):
+        using = using or router.db_for_write(self.__class__, instance=self)
         # Use the stored queue name, or fall back to get_queue_for_model for legacy jobs
         rq_queue_name = self.queue_name or get_queue_for_model(self.object_type.model if self.object_type else None)
         rq_job_id = str(self.job_id)
 
-        super().delete(*args, **kwargs)
+        super().delete(using, *args, **kwargs)
 
-        # Cancel the RQ job using the stored queue name
-        queue = django_rq.get_queue(rq_queue_name)
-        job = queue.fetch_job(rq_job_id)
+        # Defer cancellation until commit so a rollback preserves the task.
+        # Log cancellation failures so the replacement can still be enqueued.
+        transaction.on_commit(partial(self._cancel_rq_job, rq_queue_name, rq_job_id), using=using)
 
-        if job:
-            try:
+    @staticmethod
+    def _cancel_rq_job(rq_queue_name, rq_job_id):
+        """
+        Cancel an RQ task if it still exists.
+        """
+        try:
+            queue = django_rq.get_queue(rq_queue_name)
+            if job := queue.fetch_job(rq_job_id):
                 job.cancel()
-            except InvalidJobOperation:
-                # Job may raise this exception from get_status() if missing from Redis
-                pass
+        except InvalidJobOperation:
+            # The task may have already been canceled or removed from Redis.
+            pass
+        except Exception:
+            logging.getLogger('netbox.jobs').exception(
+                "Failed to cancel RQ job %s on queue %s after deletion", rq_job_id, rq_queue_name
+            )
+
+    def _user_was_deleted(self, *, lock=False):
+        """
+        Return whether the job references a deleted user.
+
+        Set lock=True to prevent deletion until the current transaction ends.
+        """
+        if self.user_id is None:
+            return False
+        # Check the write database to avoid stale results from a read replica
+        using = router.db_for_write(self.__class__, instance=self)
+        users = get_user_model().objects.using(using).filter(pk=self.user_id)
+        if lock:
+            # Allow other transactions to create foreign key references to the user
+            users = users.select_for_update(no_key=True)
+        return not users.exists()
+
+    def _should_notify(self):
+        """
+        Return whether the job's outcome calls for a notification to its user.
+        """
+        return self.notifications != JobNotificationChoices.NOTIFICATION_NEVER and (
+            self.notifications == JobNotificationChoices.NOTIFICATION_ALWAYS or
+            self.status != JobStatusChoices.STATUS_COMPLETED
+        )
 
     def start(self):
         """
         Claim a pending or scheduled job for execution. Return True if claimed, otherwise False.
+
+        Raise JobFailed before sending job_start if the job's user has been deleted.
         """
         using = router.db_for_write(self.__class__, instance=self)
         started = timezone.now()
@@ -260,6 +317,9 @@ class Job(models.Model):
 
         self.started = started
         self.status = JobStatusChoices.STATUS_RUNNING
+        if self._user_was_deleted():
+            self.error = str(_('The requesting user no longer exists.'))
+            raise JobFailed()
 
         # Send signal
         job_start.send(self)
@@ -268,9 +328,10 @@ class Job(models.Model):
 
     def terminate(self, status=JobStatusChoices.STATUS_COMPLETED, error=None, *, dispatch=True):
         """
-        Mark the job as completed, optionally specifying a particular termination status. With dispatch=False, the
-        owner's notification and job_end are left to a later _dispatch_termination() call. A deleted job raises
-        NotUpdated rather than being re-created.
+        Record the job's outcome, execution time, data and log entries.
+
+        Set dispatch=False to defer notifications and the job_end signal.
+        Raise NotUpdated if the job has been deleted.
         """
         if status not in JobStatusChoices.TERMINAL_STATE_CHOICES:
             raise ValueError(
@@ -286,7 +347,15 @@ class Job(models.Model):
         self.completed = timezone.now()
         if self.started:
             self.execution_time = self.completed - self.started
-        self.save(force_update=True)
+        # Avoid restoring stale fields from the queued job (see #23981)
+        update_fields = ('status', 'error', 'completed', 'execution_time', 'data', 'log_entries')
+        if dispatch and self._should_notify():
+            with transaction.atomic(using=router.db_for_write(self.__class__, instance=self)):
+                # Lock the user before the job, in the order a user deletion takes them
+                self._user_was_deleted(lock=True)
+                self.save(update_fields=update_fields)
+        else:
+            self.save(update_fields=update_fields)
 
         if dispatch:
             self._dispatch_termination()
@@ -296,13 +365,16 @@ class Job(models.Model):
         """
         Notify the owner (if any) of the job's outcome and send job_end.
         """
-        if self.user and self.notifications != JobNotificationChoices.NOTIFICATION_NEVER:
-            if (
-                self.notifications == JobNotificationChoices.NOTIFICATION_ALWAYS or
-                self.status != JobStatusChoices.STATUS_COMPLETED
-            ):
+        notify = self._should_notify()
+        using = router.db_for_write(self.__class__, instance=self)
+        # Lock the user and save the notification on the same connection, so that they commit together
+        with transaction.atomic(using=using):
+            if self._user_was_deleted(lock=notify):
+                # Prevent job_end receivers from accessing a deleted user
+                self.user = None
+            elif self.user and notify:
                 # A Job may be terminated more than once, so update any earlier notification in place
-                Notification.objects.update_or_create(
+                Notification.objects.using(using).update_or_create(
                     object_type=ObjectType.objects.get_for_model(self),
                     object_id=self.pk,
                     user=self.user,
@@ -336,6 +408,8 @@ class Job(models.Model):
             immediate=False,
             queue_name=None,
             notifications=None,
+            *,
+            _immediate_runs=None,
             **kwargs
     ):
         """
@@ -378,19 +452,23 @@ class Job(models.Model):
         job.full_clean()
         job.save()
 
-        # Run the job immediately, rather than enqueuing it as a background task. Note that this is a synchronous
-        # (blocking) operation, and execution will pause until the job completes.
+        # Run synchronously, allowing enqueue_once() to finish its replacement transaction first.
         if immediate:
-            func(job_id=str(job.job_id), job=job, **kwargs)
+            run = partial(func, job_id=str(job.job_id), job=job, **kwargs)
+            if _immediate_runs is None:
+                run()
+            else:
+                _immediate_runs.append(run)
 
         # Schedule the job to run at a specific date & time.
         elif schedule_at:
             callback = partial(queue.enqueue_at, schedule_at, func, job_id=str(job.job_id), job=job, **kwargs)
-            transaction.on_commit(callback)
+            # Publish once the Job's write commits, which may be routed, and then the caller's default transaction
+            transaction.on_commit(partial(transaction.on_commit, callback), using=job._state.db)
 
         # Schedule the job to run asynchronously at this first available opportunity.
         else:
             callback = partial(queue.enqueue, func, job_id=str(job.job_id), job=job, **kwargs)
-            transaction.on_commit(callback)
+            transaction.on_commit(partial(transaction.on_commit, callback), using=job._state.db)
 
         return job
